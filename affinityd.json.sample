@@ -1,0 +1,81 @@
+{
+  "Settings": {
+    "PollIntervalMs": 5000,
+    "ConfigPath": "/etc/affinityd.json",
+    "LogLevel": "Info",
+    "AutoDiscover": true,
+    "BlacklistedProcesses": [
+      "kworker",
+      "ksoftirqd",
+      "rcu",
+      "migration",
+      "cpuhp",
+      "pool_workqueue_release",
+      "writeback",
+      "rcub",
+      "idle_inject",
+      "kthreadd",
+      "irq",
+      "card0-crtc",
+      "f2fs",
+      "kswapd0",
+      "khugepaged",
+      "khungtaskd",
+      "krfcommd",
+      "ksmd",
+      "kdevtmpfs",
+      "kcompactd",
+      "kauditd",
+      "gvfs",
+      "dbus",
+      "at-spi",
+      "watchdogd",
+      "(sd-pam)",
+      "(udev-worker)"
+    ],
+    "DefaultPerformanceGroup": "UltraLowPowerCore",
+    "EnableHyprlandIntegration": true
+  },
+  "AppsByGroup": {
+    "HighPerformanceCore": [
+      {
+        "Name": "Hyprland",
+        "IsForegroundApp": true
+      },
+      {
+        "Name": "code",
+        "IsForegroundApp": true
+      },
+      {
+        "Name": "chromium",
+        "IsForegroundApp": true
+      }
+    ],
+    "PerformanceCore": [],
+    "EfficiencyCore": [
+      {
+        "Name": "discord",
+        "IsForegroundApp": false
+      }
+    ],
+    "UltraLowPowerCore": [
+      {
+        "Name": "waybar",
+        "IsForegroundApp": false
+      },
+      {
+        "Name": "swaync",
+        "IsForegroundApp": false
+      },
+      {
+        "Name": "nm-applet",
+        "IsForegroundApp": false
+      },
+      {
+        "Name": "blueman-applet",
+        "IsForegroundApp": false
+      }
+    ],
+    "UnknownCore": []
+  }
+}

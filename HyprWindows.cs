@@ -9,14 +9,34 @@ public static class HyprWindows
 
     public static void GetState()
     {
+        if (!Kernel.Config.Settings.EnableHyprlandIntegration)
+        {
+            Logger.Debug("Hyprland integration is disabled");
+            return;
+        }
+
         try
         {
             var hypr = Kernel.RunCommand("hyprctl", "activewindow -j");
+            if (string.IsNullOrEmpty(hypr))
+            {
+                Logger.Debug("No active window found");
+                return;
+            }
 
-            var app = JsonSerializer.Deserialize<Root>(hypr)!;
+            var app = JsonSerializer.Deserialize<Root>(hypr);
+            if (app == null || string.IsNullOrEmpty(app.Class))
+            {
+                Logger.Debug("Failed to deserialize Hyprland window data");
+                return;
+            }
+
             var (group, appCfg) = Kernel.GetApp(app.Class);
             if (appCfg == null)
+            {
+                Logger.Debug($"App '{app.Class}' not found in config");
                 return;
+            }
 
             if (appCfg.IsForegroundApp)
                 return;
@@ -25,10 +45,15 @@ public static class HyprWindows
             appCfg.IsForegroundApp = true;
             Kernel.Config.AppsByGroup[group].Add(appCfg);
             Kernel.Config.Dirty = true;
+            Logger.Info($"Marked '{app.Class}' as foreground app");
+        }
+        catch (JsonException e)
+        {
+            Logger.Error($"Failed to parse Hyprland data: {e.Message}");
         }
         catch (Exception e)
         {
-            Console.WriteLine($"Kernel: " + e.Message);
+            Logger.Error($"Error getting Hyprland state: {e.Message}");
         }
     }
     public record Root(
