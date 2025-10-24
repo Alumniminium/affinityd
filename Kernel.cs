@@ -5,35 +5,65 @@ namespace affinity_daemon;
 
 public static class Kernel
 {
-    public const string ConfigFile = "/etc/affinityd.json";
     public static Config Config { get; private set; } = new();
-    public static readonly List<string> BlacklistedApps =
-    [
-        "kworker", "ksoftirqd", "rcu", "migration", "cpuhp",
-        "pool_workqueue_release", "writeback", "rcub", "idle_inject",
-        "kthreadd", "irq", "card0-crtc", "f2fs", "kswapd0", "khugepaged",
-        "khungtaskd", "krfcommd", "ksmd", "kdevtmpfs", "kcompactd", "kauditd",
-        "gvfs", "dbus", "at-spi", "watchdogd", "(sd-pam)", "(udev-worker)"
-    ];
+    private static string ConfigPath => Config.Settings.ConfigPath;
 
     public static void Initialize()
     {
         ReadConfig();
+        ApplyLogLevel();
         CPU.Initialize();
     }
 
     public static void ReadConfig()
     {
-        if (!File.Exists(ConfigFile))
+        string configPath = Config.Settings.ConfigPath;
+
+        if (!File.Exists(configPath))
+        {
+            Logger.Warning($"Config file not found at {configPath}, creating default configuration");
             UpdateConfig();
+            return;
+        }
 
         try
         {
-            Config = JsonSerializer.Deserialize<Config>(File.ReadAllText(ConfigFile))!;
+            var json = File.ReadAllText(configPath);
+            var loadedConfig = JsonSerializer.Deserialize<Config>(json);
+
+            if (loadedConfig != null)
+            {
+                Config = loadedConfig;
+                Logger.Debug($"Configuration loaded from {configPath}");
+            }
+            else
+            {
+                Logger.Error("Failed to deserialize config file, using defaults");
+            }
+        }
+        catch (JsonException e)
+        {
+            Logger.Error($"Invalid JSON in config file: {e.Message}");
         }
         catch (Exception e)
         {
-            Console.WriteLine($"Error reading config file: {e.Message}");
+            Logger.Error($"Error reading config file: {e.Message}");
+        }
+
+        ApplyLogLevel();
+    }
+
+    private static void ApplyLogLevel()
+    {
+        if (Enum.TryParse<LogLevel>(Config.Settings.LogLevel, true, out var logLevel))
+        {
+            Logger.CurrentLevel = logLevel;
+            Logger.Debug($"Log level set to {logLevel}");
+        }
+        else
+        {
+            Logger.Warning($"Invalid log level '{Config.Settings.LogLevel}', using Info");
+            Logger.CurrentLevel = LogLevel.Info;
         }
     }
 
@@ -47,6 +77,7 @@ public static class Kernel
             {
                 app.ForceGroup = kvp.Key;
                 var process = processes.FirstOrDefault(p => p.ProcessName.Split(' ').First() == app.Name);
+
                 if (process == null)
                     continue;
 
@@ -54,32 +85,38 @@ public static class Kernel
 
                 if (app.ForceGroup != null && app.ForceGroup.Value != PerformanceGroup.UnknownCore)
                 {
-                    affinityMask = 0;
                     foreach (var core in CPU.CoresByGroup[app.ForceGroup.Value])
                         affinityMask |= 1 << core.LogicalCore;
                 }
+
                 try
                 {
-                    if (process.ProcessorAffinity != affinityMask)
+                    if (affinityMask != 0 && process.ProcessorAffinity != affinityMask)
                     {
                         process.ProcessorAffinity = affinityMask;
-                        Console.ForegroundColor = ConsoleColor.Green;
-                        Console.WriteLine($"\nSet affinity for {process.ProcessName[..Math.Min(32, process.ProcessName.Length)]} (PID: {process.Id}) to {affinityMask}");
+                        string processName = process.ProcessName[..Math.Min(32, process.ProcessName.Length)];
+                        Logger.Success($"Set affinity for {processName} (PID: {process.Id}) to {affinityMask:X}");
                     }
                 }
                 catch (Exception e)
                 {
-                    Console.ForegroundColor = ConsoleColor.Red;
-                    Console.WriteLine($"\nError setting affinity for {process.ProcessName[..Math.Min(32, process.ProcessName.Length)]} (PID: {process.Id}): {e.Message}");
+                    string processName = process.ProcessName[..Math.Min(32, process.ProcessName.Length)];
+                    Logger.Error($"Failed to set affinity for {processName} (PID: {process.Id}): {e.Message}");
                 }
             }
         }
 
-        UpdateConfig(processes);
+        if (Config.Settings.AutoDiscover)
+        {
+            UpdateConfig(processes);
+        }
     }
 
     public static void UpdateConfig(Process[]? processes = null)
     {
+        if (!Config.Settings.AutoDiscover)
+            return;
+
         processes ??= Process.GetProcesses();
         var filteredProcesses = new HashSet<string>();
 
@@ -88,57 +125,104 @@ public static class Kernel
             var valid = true;
             var name = process.ProcessName.Split(' ').First();
 
-            foreach (var black in BlacklistedApps)
-                if (name.Contains(black))
+            foreach (var blacklisted in Config.Settings.BlacklistedProcesses)
+            {
+                if (name.Contains(blacklisted))
+                {
                     valid = false;
+                    break;
+                }
+            }
 
             if (valid)
                 filteredProcesses.Add(name);
         }
 
         var addedAny = false;
-        foreach (var process in filteredProcesses)
+        foreach (var processName in filteredProcesses)
         {
-            var (group, app) = GetApp(process);
+            var (group, app) = GetApp(processName);
             if (app != null)
                 continue;
 
             addedAny = true;
-            Console.WriteLine($"Adding {process} to config");
-            Config.AppsByGroup[group].Add(new AppCfg { Name = process, ForceGroup = PerformanceGroup.UltraLowPowerCore });
+            Logger.Info($"Auto-discovered new process: {processName}");
+            var defaultGroup = Config.Settings.DefaultPerformanceGroup;
+            Config.AppsByGroup[defaultGroup].Add(new AppCfg
+            {
+                Name = processName,
+                ForceGroup = defaultGroup
+            });
         }
 
         if (addedAny || Config.Dirty)
         {
+            SaveConfig();
+        }
+    }
+
+    private static void SaveConfig()
+    {
+        try
+        {
             Config.Dirty = false;
             Config.AppsByGroup = Config.AppsByGroup.OrderByDescending(x => x.Key).ToDictionary();
-            Console.WriteLine($"Writing config file... ({ConfigFile})");
-            File.WriteAllText(ConfigFile, JsonSerializer.Serialize(Config, new JsonSerializerOptions { WriteIndented = true }));
+
+            var options = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never
+            };
+
+            string json = JsonSerializer.Serialize(Config, options);
+            File.WriteAllText(ConfigPath, json);
+            Logger.Info($"Configuration saved to {ConfigPath}");
+        }
+        catch (Exception e)
+        {
+            Logger.Error($"Failed to save configuration: {e.Message}");
         }
     }
 
     public static string RunCommand(string cmd, string args)
     {
-        var processStartInfo = new ProcessStartInfo
+        try
         {
-            FileName = cmd,
-            Arguments = args,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
+            var processStartInfo = new ProcessStartInfo
+            {
+                FileName = cmd,
+                Arguments = args,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
 
-        var process = Process.Start(processStartInfo);
+            var process = Process.Start(processStartInfo);
 
-        if (process is null)
+            if (process is null)
+            {
+                Logger.Error($"Failed to start process: {cmd} {args}");
+                return "";
+            }
+
+            string output = process.StandardOutput.ReadToEnd();
+            string error = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+
+            if (!string.IsNullOrEmpty(error))
+            {
+                Logger.Debug($"Command '{cmd} {args}' returned error: {error}");
+                return error;
+            }
+
+            return output;
+        }
+        catch (Exception e)
+        {
+            Logger.Error($"Exception running command '{cmd} {args}': {e.Message}");
             return "";
-
-        string output = process.StandardOutput.ReadToEnd();
-        string error = process.StandardError.ReadToEnd();
-        process.WaitForExit();
-
-        return string.IsNullOrEmpty(error) ? output : error;
+        }
     }
 
     public static (PerformanceGroup, AppCfg?) GetApp(string name)
@@ -147,8 +231,10 @@ public static class Kernel
         {
             Config.AppsByGroup.TryAdd(group, []);
             foreach (var app in Config.AppsByGroup[group])
+            {
                 if (app.Name == name)
                     return (group, app);
+            }
         }
 
         return (PerformanceGroup.UnknownCore, null);
